@@ -89,6 +89,232 @@ services:
     volumes:
       - db-postgres:/var/lib/postgresql/data
 
+  # Demo data for the director dashboard (ahmad-web#457). A separate stock
+  # Postgres with its own volume: the init script below runs once, on the
+  # first start with an empty volume, and seeds schema `director_demo`.
+  # DataLens connects as `director_demo_ro` (password = SERVICE_PASSWORD_DIRECTORDEMORO),
+  # host `director-demo-db`, port 5432, database `director_demo`. No `ports:`.
+  # To re-seed: delete the volume and redeploy, or pipe the script into psql.
+  director-demo-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *logging
+    healthcheck:
+      test: ["CMD", "pg_isready", "-d", "director_demo", "-U", "director"]
+      interval: 10s
+      retries: 6
+      timeout: 5s
+      start_period: 10s
+    environment:
+      POSTGRES_DB: director_demo
+      POSTGRES_USER: director
+      POSTGRES_PASSWORD: ${SERVICE_PASSWORD_DIRECTORDEMO}
+      DIRECTOR_DEMO_RO_PASSWORD: ${SERVICE_PASSWORD_DIRECTORDEMORO}   # read by the script via psql \getenv
+    volumes:
+      - db-director-demo:/var/lib/postgresql/data
+      # Coolify writes `content:` to the source path before the container starts.
+      - type: bind
+        source: ./director-demo/01-director-demo.sql
+        target: /docker-entrypoint-initdb.d/01-director-demo.sql
+        read_only: true
+        content: |
+          -- Demo data for the director dashboard in DataLens (ahmad-web#457).
+          -- Runs once, from /docker-entrypoint-initdb.d, on an empty volume.
+          -- Deterministic: every random value is a hash of its key, so a re-run
+          -- produces the same rows. Contains no dollar signs on purpose: Coolify
+          -- may interpolate them in a `content:` mount.
+          \set ON_ERROR_STOP on
+          \getenv ro_pass DIRECTOR_DEMO_RO_PASSWORD
+
+          BEGIN;
+
+          DROP SCHEMA IF EXISTS director_demo CASCADE;
+          CREATE SCHEMA director_demo;
+
+          -- Uniform [0, 1) from a text key.
+          CREATE FUNCTION pg_temp.rnd(k text) RETURNS double precision
+            LANGUAGE sql IMMUTABLE
+            RETURN ('x' || substr(md5(k), 1, 8))::bit(32)::bigint / 4294967296.0;
+
+          -- Smooth curve in [0, 1] over day index d: two sine waves with per-key
+          -- period and phase, plus a little daily noise.
+          CREATE FUNCTION pg_temp.wave(k text, d int) RETURNS double precision
+            LANGUAGE sql IMMUTABLE
+            RETURN greatest(0, least(1,
+              0.5
+              + 0.28 * sin(2 * pi() * d / (9 + 6 * pg_temp.rnd(k || ':p1')) + 2 * pi() * pg_temp.rnd(k || ':f1'))
+              + 0.14 * sin(2 * pi() * d / (23 + 10 * pg_temp.rnd(k || ':p2')) + 2 * pi() * pg_temp.rnd(k || ':f2'))
+              + 0.08 * (2 * pg_temp.rnd(k || ':n' || d) - 1)
+            ));
+
+          CREATE TEMP TABLE day_ AS
+            SELECT d::date AS work_date, (d::date - date '2024-01-01') AS di
+            FROM generate_series(date '2024-01-01', date '2024-12-31', interval '1 day') AS d;
+
+          CREATE TEMP TABLE shift_ (shift) AS
+            VALUES ('Смена A'), ('Смена B'), ('Смена C');
+
+          CREATE TEMP TABLE line_ (line_id, equipment_type) AS
+            VALUES ('L01', 'Станок 1'), ('L02', 'Станок 1'),
+                   ('L03', 'Станок 2'), ('L04', 'Станок 2'),
+                   ('L05', 'Станок 3');
+
+          CREATE TEMP TABLE product_ (idx, product) AS
+            VALUES (0, 'Полотно 100'), (1, 'Полотно 200'), (2, 'Нить хлопковая');
+
+          -- lo/hi: cumulative frequency band; mult: how long this reason usually lasts.
+          CREATE TEMP TABLE reason_ (reason_code, reason_name, kind, lo, hi, mult) AS
+            VALUES ('C02', 'C02 Смена заказа',              'Плановые',    0.00, 0.24, 0.7),
+                   ('C01', 'C01 Уборка машины',             'Плановые',    0.24, 0.44, 0.8),
+                   ('C04', 'C04 Сервис/ТО',                 'Плановые',    0.44, 0.58, 1.6),
+                   ('D02', 'D02 Неисправность весов',       'Внеплановые', 0.58, 0.71, 1.2),
+                   ('C03', 'C03 Диагностика',               'Плановые',    0.71, 0.82, 1.0),
+                   ('D03', 'D03 Отсутствие электроэнергии', 'Внеплановые', 0.82, 0.92, 1.9),
+                   ('C05', 'C05 Тест материала',            'Плановые',    0.92, 1.00, 0.9);
+
+          CREATE TEMP TABLE employee_ (employee_name) AS
+            VALUES ('Константинопольский К.К.'), ('Петров К.А.'), ('Владимирова Д.А.'),
+                   ('Васильков Е.В.'), ('Пушкина М.Е.'), ('Дробыш К.Г.');
+
+          -- Line metrics: produced, speed, efficiency, OEE.
+          CREATE TEMP TABLE slot_ AS
+            SELECT dy.work_date, dy.di, s.shift, l.line_id, l.equipment_type,
+                   dy.work_date || '|' || s.shift || '|' || l.line_id AS k
+            FROM day_ dy CROSS JOIN shift_ s CROSS JOIN line_ l;
+
+          -- Downtime: a smooth daily idle level per line (2..10 h per day, as the
+          -- mock's 24 h minus 14..22 h of work), shared out between shifts, then
+          -- between 1..4 events per shift with reason-dependent weights.
+          CREATE TEMP TABLE event_ AS
+            WITH shift_idle AS (
+              SELECT sl.*,
+                     (2 + 8 * (1 - pg_temp.wave('work:' || sl.line_id, sl.di))) / 3
+                       * (0.75 + 0.5 * pg_temp.rnd(sl.k || ':idle')) AS idle_h,
+                     1 + floor(4 * pg_temp.rnd(sl.k || ':n'))::int AS n
+              FROM slot_ sl
+            ), raw AS (
+              SELECT si.work_date, si.shift, si.line_id, si.equipment_type, si.idle_h, e.i,
+                     r.reason_code, r.reason_name, r.kind,
+                     r.mult * (0.6 + 0.8 * pg_temp.rnd(si.k || ':w' || e.i)) AS w
+              FROM shift_idle si
+              CROSS JOIN LATERAL generate_series(1, si.n) AS e(i)
+              JOIN reason_ r
+                ON pg_temp.rnd(si.k || ':r' || e.i) >= r.lo
+               AND pg_temp.rnd(si.k || ':r' || e.i) < r.hi
+            )
+            SELECT work_date, shift, line_id, equipment_type, reason_code, reason_name, kind, i,
+                   round((idle_h * w / sum(w) OVER (PARTITION BY work_date, shift, line_id))::numeric, 2)
+                     AS duration_hours
+            FROM raw;
+
+          CREATE TABLE director_demo.downtime_event (
+            event_id       bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            work_date      date         NOT NULL,
+            shift          text         NOT NULL,
+            line_id        text         NOT NULL,
+            equipment_type text         NOT NULL,
+            reason_code    text         NOT NULL,
+            reason_name    text         NOT NULL,
+            kind           text         NOT NULL,
+            duration_hours numeric(5,2) NOT NULL
+          );
+
+          INSERT INTO director_demo.downtime_event
+            (work_date, shift, line_id, equipment_type, reason_code, reason_name, kind, duration_hours)
+          SELECT work_date, shift, line_id, equipment_type, reason_code, reason_name, kind, duration_hours
+          FROM event_
+          ORDER BY work_date, shift, line_id, i;
+
+          CREATE TABLE director_demo.line_shift_metrics (
+            work_date          date         NOT NULL,
+            shift              text         NOT NULL,
+            line_id            text         NOT NULL,
+            equipment_type     text         NOT NULL,
+            product            text         NOT NULL,
+            planned_hours      numeric(5,2) NOT NULL,
+            idle_hours         numeric(5,2) NOT NULL,
+            work_hours         numeric(5,2) NOT NULL,
+            produced_items     integer      NOT NULL,
+            produced_packs     numeric(10,1) NOT NULL,
+            produced_kg        numeric(10,2) NOT NULL,
+            line_speed_upm     numeric(6,1) NOT NULL,
+            net_efficiency_pct numeric(5,2) NOT NULL,
+            oee_pct            numeric(5,2) NOT NULL,
+            PRIMARY KEY (work_date, shift, line_id)
+          );
+
+          INSERT INTO director_demo.line_shift_metrics
+          SELECT m.work_date, m.shift, m.line_id, m.equipment_type, p.product,
+                 8, m.idle_hours, 8 - m.idle_hours,
+                 m.items, round(m.items * 0.1, 1), round(m.items * 0.85, 2),
+                 m.speed, m.net_eff, m.oee
+          FROM (
+            SELECT sl.work_date, sl.shift, sl.line_id, sl.equipment_type,
+                   floor(3 * pg_temp.rnd(sl.k || ':product'))::int AS product_idx,
+                   coalesce(dt.idle_hours, 0) AS idle_hours,
+                   round((4800 + 1200 * pg_temp.wave('produced:' || sl.line_id, sl.di)) / 3
+                         * (1 + 0.04 * (2 * pg_temp.rnd(sl.k || ':items') - 1)))::int AS items,
+                   round((120 + 340 * pg_temp.wave('speed:' || sl.line_id, sl.di)
+                         + 8 * (2 * pg_temp.rnd(sl.k || ':speed') - 1))::numeric, 1) AS speed,
+                   round(least(100, 75 + 25 * pg_temp.wave('net-eff:' || sl.line_id, sl.di)
+                         + 1.5 * (2 * pg_temp.rnd(sl.k || ':net-eff') - 1))::numeric, 2) AS net_eff,
+                   round(least(100, 75 + 25 * pg_temp.wave('oee:' || sl.line_id, sl.di)
+                         + 1.5 * (2 * pg_temp.rnd(sl.k || ':oee') - 1))::numeric, 2) AS oee
+            FROM slot_ sl
+            LEFT JOIN (
+              SELECT work_date, shift, line_id, sum(duration_hours) AS idle_hours
+              FROM director_demo.downtime_event
+              GROUP BY work_date, shift, line_id
+            ) dt USING (work_date, shift, line_id)
+          ) m
+          JOIN product_ p ON p.idx = m.product_idx
+          ORDER BY m.work_date, m.shift, m.line_id;
+
+          -- Personnel: every employee in every shift, as the mock's heatmap.
+          -- Efficiency mix: 70 % of cells 95..99, 18 % 85..89, 12 % 78..84.
+          CREATE TABLE director_demo.personnel_shift (
+            work_date      date     NOT NULL,
+            shift          text     NOT NULL,
+            employee_name  text     NOT NULL,
+            efficiency_pct smallint NOT NULL,
+            output_items   integer  NOT NULL,
+            PRIMARY KEY (work_date, shift, employee_name)
+          );
+
+          INSERT INTO director_demo.personnel_shift
+          SELECT x.work_date, x.shift, x.employee_name,
+                 (CASE WHEN x.roll >= 0.88 THEN 78 + floor(7 * x.pick)
+                       WHEN x.roll >= 0.70 THEN 85 + floor(5 * x.pick)
+                       ELSE 95 + floor(5 * x.pick) END)::smallint,
+                 (150 + floor(101 * pg_temp.rnd(x.k || ':output')))::int
+          FROM (
+            SELECT dy.work_date, s.shift, e.employee_name,
+                   dy.work_date || '|' || s.shift || '|' || e.employee_name AS k,
+                   pg_temp.rnd(dy.work_date || '|' || s.shift || '|' || e.employee_name || ':roll') AS roll,
+                   pg_temp.rnd(dy.work_date || '|' || s.shift || '|' || e.employee_name || ':pick') AS pick
+            FROM day_ dy CROSS JOIN shift_ s CROSS JOIN employee_ e
+          ) x
+          ORDER BY x.work_date, x.shift, x.employee_name;
+
+          ANALYZE director_demo.downtime_event;
+          ANALYZE director_demo.line_shift_metrics;
+          ANALYZE director_demo.personnel_shift;
+
+          -- Read-only role for the DataLens connection: anonymous public-link
+          -- queries run with the connection's credentials. Re-runnable: an existing
+          -- role only gets its password reset, the schema's grants are re-issued.
+          SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = 'director_demo_ro') AS ro_exists \gset
+          \if :ro_exists
+          ALTER ROLE director_demo_ro LOGIN PASSWORD :'ro_pass';
+          \else
+          CREATE ROLE director_demo_ro LOGIN PASSWORD :'ro_pass';
+          \endif
+          GRANT CONNECT ON DATABASE director_demo TO director_demo_ro;
+          GRANT USAGE ON SCHEMA director_demo TO director_demo_ro;
+          GRANT SELECT ON ALL TABLES IN SCHEMA director_demo TO director_demo_ro;
+
+          COMMIT;
+
   temporal:
     image: ghcr.io/datalens-tech/datalens-temporal:1.27.2    # upstream (no fork)
     pull_policy: ${IMAGE_PULL_POLICY:-always}
@@ -433,5 +659,6 @@ services:
 
 volumes:
   db-postgres:
+  db-director-demo:
 
 # NO top-level `networks:` — Coolify creates and manages the stack network automatically.
