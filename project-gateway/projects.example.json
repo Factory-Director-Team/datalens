@@ -1,0 +1,20 @@
+{
+  "origin": "https://dashboards.example.org",
+  "issuer": "https://sso.example.org/realms/staff",
+  "client": "datalens",
+  "projects": {
+    "hr": {
+      "title": "HR",
+      "origin": "https://hr.example.org",
+      "verify": "https://hr.example.org/api/v1/bi/verify-launch/",
+      "reports": {
+        "staff": {
+          "profile": "0000000000000000000000000000000000000000000000000000000000000000",
+          "workbook": "aaaaaaaaaaaaa",
+          "entries": ["bbbbbbbbbbbbb", "ccccccccccccc", "ddddddddddddd", "eeeeeeeeeeeee"]
+        }
+      }
+    },
+    "sales": {"title": "Продажи"}
+  }
+}
