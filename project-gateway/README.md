@@ -45,3 +45,13 @@ Use two projects, two open tabs and a published report on synthetic views. Verif
 Back up metadata, publication mappings and encryption keys together. To roll back, first close ingress. Restore the last compatible project-aware stack or a matching pre-migration snapshot. Never switch off project isolation on a populated multi-project database.
 
 Run the gateway tests with Python 3.12 from this directory after installing `requirements.txt` and pytest. Use `python -m pytest -q`. The suite uses a real ASGI gateway, test signing keys and synthetic responses for Keycloak, the host application and UI.
+
+## Host-managed editor sessions
+
+An application with its own SSO can also serve as the identity provider for its own editor. This is a separate, optional deployment mode for a single integrated application. Leave `host_editor` unset to retain the default Keycloak login and role mapping.
+
+Configure `host_editor` with a logical project and a fixed path to a login page on the registered application origin. Every publication must have a separate `tenant` matching the logical project name, a hyphen and the first 16 hexadecimal characters of its verified profile. Publications for one profile share that tenant. The gateway rejects collisions between profiles and disallows an unrestricted direct login to the shared project. Include the logical project and the complete set of physical tenant names in `MULTITENANCY_PROJECTS`. Create isolated copies of the workbooks and scoped read-only connections in their corresponding tenants before switching.
+
+A direct visit or a link to `/_bi/open/<project>` starts a top-level navigation to the host login page. The host checks its SSO session, access to the profile and edit authorization, then issues a short-lived single-use code using a same-origin POST protected by CSRF. Its page exchanges that code with `POST /_bi/editor/<project>` using the same JSON and Origin requirements as the iframe flow. Verification uses the distinct actions `editor_exchange` and `editor_check` and requires `purpose: "editor"` on both responses. The gateway chooses the tenant from the verified profile and the trusted registry. The application cannot request an administrative role. The editor uses a separate host-only login cookie. A reverse proxy must preserve the matching frame cookie on frame requests and the login cookie on direct requests. Never forward the application's credentials upstream.
+
+Opening the editor does not promote existing frames. Recheck the live host session for every data request. Test that the two code types cannot be interchanged, that changing profiles invalidates open contexts and that the host's logout closes both modes. Keep the publication dependency list up to date when adding new charts.
