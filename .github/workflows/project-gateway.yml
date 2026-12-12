@@ -1,0 +1,38 @@
+name: Project gateway
+on:
+  pull_request:
+    paths:
+      - project-gateway/**
+      - docker-compose.projects.yaml
+      - .github/workflows/project-gateway.yml
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r project-gateway/requirements.txt pytest
+      - run: python -m pytest -q
+        working-directory: project-gateway
+      - name: Check private service bindings
+        env:
+          BI_CONFIG_DIR: /tmp/bi-test
+          MULTITENANCY_PROJECTS: hr,sales
+          BI_DB_PASSWORD: test-only
+          BI_COOKIE_SECRET: test-only
+          BI_PUBLIC_KEY: test-only
+          BI_CRYPTO_KEY: test-only
+          BI_US_IMAGE: test/us:dev
+          BI_UI_IMAGE: test/ui:dev
+          BI_CONTROL_IMAGE: test/control:dev
+          BI_DATA_IMAGE: test/data:dev
+        run: |
+          docker compose -f docker-compose.projects.yaml config --format json |
+            jq -e '([.services | to_entries[] | select(.value.ports != null) | .key] == ["gateway"]) and (.services.gateway.ports[0].host_ip == "127.0.0.1")'
+      - run: docker build --tag project-gateway:pr project-gateway

@@ -10,6 +10,10 @@
 
 [**DataLens**](https://datalens.tech) is a modern business intelligence and data visualization system. It was developed and extensively used as a primary BI tool in Yandex and is also available as a part of [Yandex Cloud](https://datalens.yandex.com) platform. See also [our roadmap](https://github.com/orgs/datalens-tech/projects/1), [releases notes](https://github.com/datalens-tech/datalens/releases) and [community in telegram](https://t.me/YandexDataLens).
 
+## Project isolation (opt-in)
+
+The [project gateway](project-gateway/README.md) provides a Keycloak project catalog and separate read-only application frames. It requires the matching project-enabled service images. The default stack below is unchanged.
+
 ## Getting started
 
 ### Installing Docker

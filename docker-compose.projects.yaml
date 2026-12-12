@@ -1,0 +1,134 @@
+# Standalone project stack. Deliberately never merge with the legacy public UI ports.
+name: datalens-projects
+
+x-native: &native
+  MULTITENANCY_ENABLED: "true"
+  AUTH_ENABLED: "true"
+  AUTH_TOKEN_PUBLIC_KEY: ${BI_PUBLIC_KEY:?Use the gateway verification PEM}
+  APP_INSTALLATION: opensource
+
+x-api: &api
+  MULTITENANCY_ENABLED: "true"
+  AUTH__TYPE: NATIVE
+  AUTH__JWT_ALGORITHM: PS256
+  AUTH__JWT_KEY: ${BI_PUBLIC_KEY:?Use the gateway verification PEM}
+  US_HOST: http://us:8080
+  RQE_FORCE_OFF: "1"
+  RQE_SECRET_KEY: ""
+  RQE_CACHES_ON: "0"
+  MUTATIONS_CACHES_ON: "0"
+  CACHES_ON: "0"
+  CACHE_INVALIDATION__ENABLED: "false"
+  DL_CRY_ACTUAL_KEY_ID: KEY
+  DL_CRY_KEY_VAL_ID_KEY: ${BI_CRYPTO_KEY:?Set an independent connector encryption key}
+  CONNECTOR_AVAILABILITY_VISIBLE: postgres,clickhouse
+
+services:
+  postgres:
+    image: ${BI_POSTGRES_IMAGE:-ghcr.io/datalens-tech/datalens-postgres:16}
+    restart: unless-stopped
+    networks: [private]
+    environment:
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: dl
+      POSTGRES_PASSWORD: ${BI_DB_PASSWORD:?Set a URL-safe password}
+      POSTGRES_DB_COMPENG: pg-compeng-db
+      POSTGRES_DB_US: pg-us-db
+      INIT_DEMO_DATA: "0"
+      INIT_DB_DEMO: "0"
+      INIT_DB_AUTH: "0"
+      INIT_DB_META_MANAGER: "0"
+      INIT_DB_TEMPORAL: "0"
+      INIT_EXTERNAL_POSTGRES: "0"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "dl", "-d", "pg-us-db"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  us:
+    image: ${BI_US_IMAGE:?Pin the project-enabled US image}
+    networks: [private]
+    restart: unless-stopped
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      <<: *native
+      MULTITENANCY_PROJECTS: ${MULTITENANCY_PROJECTS:?Set comma-separated slugs}
+      APP_ENV: prod
+      APP_PORT: "8080"
+      POSTGRES_DSN_LIST: postgres://dl:${BI_DB_PASSWORD}@postgres:5432/pg-us-db
+      CONTROL_API_CRYPTO_KEY: ${BI_CRYPTO_KEY}
+      SKIP_INSTALL_DB_EXTENSIONS: "1"
+      USE_DEMO_DATA: "0"
+      US_SURPRESS_DB_STATUS_LOGS: "true"
+
+  control-api:
+    image: ${BI_CONTROL_IMAGE:?Pin the project-enabled control image}
+    restart: unless-stopped
+    networks: [private, sources]
+    depends_on: [us]
+    environment:
+      <<: *api
+      BI_API_UWSGI_WORKERS_COUNT: "2"
+
+  data-api:
+    image: ${BI_DATA_IMAGE:?Pin the project-enabled data image}
+    restart: unless-stopped
+    networks: [private, sources]
+    depends_on: [us]
+    environment:
+      <<: *api
+      BI_COMPENG_PG_ON: "1"
+      BI_COMPENG_PG_URL: postgres://dl:${BI_DB_PASSWORD}@postgres:5432/pg-compeng-db
+      GUNICORN_WORKERS_COUNT: "2"
+
+  ui:
+    image: ${BI_UI_IMAGE:?Pin the project-enabled UI image}
+    restart: unless-stopped
+    networks: [private]
+    depends_on: [control-api, data-api, us]
+    environment:
+      <<: *native
+      APP_ENV: production
+      APP_MODE: full
+      US_ENDPOINT: http://us:8080
+      BI_API_ENDPOINT: http://control-api:8080
+      BI_DATA_ENDPOINT: http://data-api:8080
+      AUTH_SIGNUP_DISABLED: "true"
+      AUTH_MANAGE_LOCAL_USERS_DISABLED: "true"
+      SSO_ENABLED: "false"
+      EXPORT_WORKBOOK_ENABLED: "false"
+      COOKIE_SECRET: ${BI_COOKIE_SECRET:?Use a random cookie secret}
+
+  gateway:
+    build: ./project-gateway
+    restart: unless-stopped
+    depends_on: [ui]
+    environment:
+      MULTITENANCY_ENABLED: "true"
+      MULTITENANCY_PROJECTS: ${MULTITENANCY_PROJECTS}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [private, ingress]
+    volumes:
+      - ${BI_CONFIG_DIR:?Mount the private gateway config}:/run/bi:ro
+    ports:
+      - "127.0.0.1:${BI_LISTEN_PORT:-18080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/_bi/live', timeout=2)"]
+      interval: 15s
+      timeout: 4s
+      retries: 3
+
+volumes:
+  pgdata:
+
+networks:
+  private: {internal: true}
+  sources: {internal: true}
+  ingress: {}

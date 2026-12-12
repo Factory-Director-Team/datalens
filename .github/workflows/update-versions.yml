@@ -27,15 +27,23 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: '${{ github.event.pull_request.head.ref }}${{ inputs.pr_head }}'
-          token: ${{ secrets.GH_TOKEN }}
+          token: ${{ secrets.GH_TOKEN || github.token }}
+          persist-credentials: ${{ github.event_name != 'pull_request' || github.repository_owner == 'datalens-tech' }}
       - uses: frenck/action-setup-yq@c4b5be8b4a215c536a41d436757d9feb92836d4f # v1.0.2
+        with:
+          version: v4.45.1
       - name: script update-versions
         run: ./scripts/update-versions.sh
+      - name: Check generated Compose on pull requests
+        if: github.event_name == 'pull_request'
+        run: docker compose -f docker-compose.yaml config --quiet
       - name: initialize mandatory git config
+        if: github.event_name != 'pull_request' || github.repository_owner == 'datalens-tech'
         run: |
           git config user.name "GitHub Actions"
           git config user.email noreply@github.com
       - name: commit changed files
+        if: github.event_name != 'pull_request' || github.repository_owner == 'datalens-tech'
         run: |
           git add docker-compose.yaml
           git add docker-compose.dev.yaml
