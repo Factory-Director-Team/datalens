@@ -30,6 +30,8 @@ jobs:
           token: ${{ secrets.GH_TOKEN || github.token }}
           persist-credentials: ${{ github.event_name != 'pull_request' || github.repository_owner == 'datalens-tech' }}
       - uses: frenck/action-setup-yq@c4b5be8b4a215c536a41d436757d9feb92836d4f # v1.0.2
+        with:
+          version: v4.45.1
       - name: script update-versions
         run: ./scripts/update-versions.sh
       - name: Check generated Compose on pull requests
