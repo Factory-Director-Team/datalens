@@ -34,7 +34,7 @@ STATIC = re.compile(
 
 
 @dataclass(frozen=True)
-class Frame:
+class HostGrant:
     subject: str
     report: str
     grant: str
@@ -44,7 +44,7 @@ class Frame:
 class Context:
     project: str
     browser: str
-    frame: Frame | None = None
+    frame: HostGrant | None = None
 
 
 class Expiring:
@@ -114,7 +114,8 @@ def create_app(config, signer, client_secret, app_keys, http=None):
     backend = http or httpx.AsyncClient(
         follow_redirects=False, trust_env=False, timeout=8
     )
-    oidc = Keycloak(config, client_secret, backend)
+    host = config.host_editor
+    oidc = None if host else Keycloak(config, client_secret, backend)
     challenges, logins, contexts = Expiring(), Expiring(), Expiring()
 
     @asynccontextmanager
@@ -125,6 +126,10 @@ def create_app(config, signer, client_secret, app_keys, http=None):
             await backend.aclose()
 
     def login_redirect():
+        if host:
+            return RedirectResponse(
+                config.projects[host.project].origin + host.path, 303
+            )
         challenge = Challenge(
             secrets.token_urlsafe(24),
             secrets.token_urlsafe(48),
@@ -138,6 +143,9 @@ def create_app(config, signer, client_secret, app_keys, http=None):
     async def direct(request):
         path = request.url.path
         if request.headers.get("sec-fetch-dest") not in {None, "document"}:
+            raise HTTPException(403)
+        slug = request.path_params.get("project")
+        if host and (path == "/_bi/callback" or (slug and slug != host.project)):
             raise HTTPException(403)
         if path == "/_bi/callback":
             challenge = challenges.get(request.query_params.get("state"), pop=True)
@@ -166,13 +174,18 @@ def create_app(config, signer, client_secret, app_keys, http=None):
         if not user:
             return login_redirect()
         try:
-            roles = memberships(config, await oidc.current(user))
+            if host:
+                await check_host_grant(host.project, user, editor=True)
+                roles = {host.project: "editor"}
+                if path == "/":
+                    slug = host.project
+            else:
+                roles = memberships(config, await oidc.current(user))
         except HTTPException as error:
-            if error.status_code != 401:
+            if error.status_code != 401 and not (host and error.status_code == 403):
                 raise
             logins.get(browser, pop=True)
             return login_redirect()
-        slug = request.path_params.get("project")
         if slug:
             if slug not in roles:
                 raise HTTPException(403)
@@ -205,12 +218,28 @@ def create_app(config, signer, client_secret, app_keys, http=None):
             or len(data["sub"]) > 255
         ):
             raise HTTPException(403)
+        expected = "editor" if action.startswith("editor_") else "viewer"
+        if data.get("purpose", "viewer") != expected:
+            raise HTTPException(403)
         scope = resolve_publication(config, slug, data)
         if not scope:
             raise HTTPException(403)
         return scope, data
 
-    async def launch(request):
+    async def check_host_grant(slug, proof, *, editor):
+        scope, data = await application(
+            slug, "editor_check" if editor else "check", proof.grant
+        )
+        if data["sub"] != proof.subject or data["report"] != proof.report:
+            raise HTTPException(403)
+        return scope
+
+    async def launch_editor(request):
+        if not host or request.path_params["project"] != host.project:
+            raise HTTPException(403)
+        return await launch(request, editor=True)
+
+    async def launch(request, editor=False):
         slug = request.path_params["project"]
         project = config.projects.get(slug)
         if (
@@ -245,12 +274,22 @@ def create_app(config, signer, client_secret, app_keys, http=None):
             or not re.fullmatch(r"[A-Za-z0-9_-]{43}", body["code"])
         ):
             raise HTTPException(400)
-        scope, data = await application(slug, "exchange", body["code"])
+        scope, data = await application(
+            slug, "editor_exchange" if editor else "exchange", body["code"]
+        )
         if not isinstance(data.get("grant"), str) or not data["grant"]:
             raise HTTPException(403)
-        frame = Frame(data["sub"], data["report"], data["grant"])
+        proof = HostGrant(data["sub"], data["report"], data["grant"])
+        if editor:
+            # Editor grants are distinct from embeds even if the same person uses both.
+            logins.get(request.cookies.get(LOGIN), pop=True)
+            browser = logins.add(proof, 1800)
+            ctx = contexts.add(Context(slug, browser), 1800)
+            response = JSONResponse({"url": "/?__bi=" + ctx}, headers=headers)
+            cookie(response, LOGIN, browser, 1800)
+            return response
         browser = secrets.token_hex(24)
-        ctx = contexts.add(Context(slug, browser, frame), 1800)
+        ctx = contexts.add(Context(slug, browser, proof), 1800)
         url = "/" + scope["entryIds"][0] + "?_embedded=1&__bi=" + ctx
         response = JSONResponse({"url": url}, headers=headers)
         cookie(response, BINDING + ctx, browser, 1800)
@@ -265,9 +304,7 @@ def create_app(config, signer, client_secret, app_keys, http=None):
             if request.cookies.get(BINDING + ctx) != context.browser:
                 raise HTTPException(403)
             frame = context.frame
-            scope, data = await application(slug, "check", frame.grant)
-            if data["sub"] != frame.subject or data["report"] != frame.report:
-                raise HTTPException(403)
+            scope = await check_host_grant(slug, frame, editor=False)
             return user_claims(
                 config, frame.subject, scope, "viewer", ctx, int(time.time())
             )
@@ -276,6 +313,18 @@ def create_app(config, signer, client_secret, app_keys, http=None):
         user = logins.get(context.browser)
         if not user:
             raise HTTPException(401)
+        if host:
+            if slug != host.project:
+                raise HTTPException(403)
+            scope = await check_host_grant(slug, user, editor=True)
+            return user_claims(
+                config,
+                user.subject,
+                {"id": scope["id"], "mode": "direct"},
+                "editor",
+                ctx,
+                int(time.time()),
+            )
         info = await oidc.current(user)
         roles = memberships(config, info)
         if slug not in roles:
@@ -351,7 +400,9 @@ def create_app(config, signer, client_secret, app_keys, http=None):
             scope = claims["project"]
             dest = request.headers.get("sec-fetch-dest")
             if scope["mode"] == "embed":
-                ancestors = config.projects[scope["id"]].origin
+                ancestors = config.projects[
+                    host.project if host else scope["id"]
+                ].origin
                 if dest in {"document", "object", "frame", "embed"}:
                     raise HTTPException(403)
                 if (dest == "iframe" or not header) and (
@@ -418,6 +469,7 @@ def create_app(config, signer, client_secret, app_keys, http=None):
             Route("/_bi/callback", direct),
             Route("/_bi/logout", direct, methods=["POST", "GET"]),
             Route("/_bi/embed/{project}", launch, methods=["POST", "OPTIONS"]),
+            Route("/_bi/editor/{project}", launch_editor, methods=["POST", "OPTIONS"]),
             Route(
                 "/{rest:path}",
                 proxy,
@@ -440,7 +492,9 @@ def create_app(config, signer, client_secret, app_keys, http=None):
         response.headers.update(
             {
                 "Cache-Control": "private, no-store",
-                "Referrer-Policy": "no-referrer",
+                "Referrer-Policy": "same-origin"
+                if request.url.path == "/_bi/logout"
+                else "no-referrer",
                 "X-Content-Type-Options": "nosniff",
             }
         )
@@ -459,15 +513,17 @@ def from_env():
     try:
         config = Config.model_validate_json((root / "projects.json").read_bytes())
         assert_projects = set(os.environ["MULTITENANCY_PROJECTS"].split(","))
-        if set(config.projects) != assert_projects:
+        if config.tenant_ids != assert_projects:
             raise ValueError()
         signer = serialization.load_pem_private_key(
             (root / "private.pem").read_bytes(), password=None
         )
         if not isinstance(signer, RSAPrivateKey) or signer.key_size < 2048:
             raise ValueError()
-        client_secret = (root / "oidc-secret").read_text().strip()
-        if not client_secret:
+        client_secret = (
+            None if config.host_editor else (root / "oidc-secret").read_text().strip()
+        )
+        if not config.host_editor and not client_secret:
             raise ValueError()
         keys = {
             k: (root / (k + ".key")).read_text().strip()
